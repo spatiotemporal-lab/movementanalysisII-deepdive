@@ -1,0 +1,646 @@
+---
+title: "Movement Analysis II – Embedding Movement into Context"
+author: "Chantal Fuchs"
+date: today
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+bibliography: references.bib
+csl: https://www.zotero.org/styles/apa
+---
+
+## Introduction
+
+Last week I built a travel mode classifier for GPS tracks from Beijing using only movement parameters: speed, acceleration, turning angle, and sinuosity. That model already reached a reasonable accuracy, but it ignored something obvious — movement always happens *somewhere*, and that somewhere carries a lot of information. A person travelling at 40 km/h is probably in a car, but if they are also snapped to a subway line, they are almost certainly on the subway. This is the idea behind Context-Aware Movement Analysis (CAMA) [@laube2014].
+
+In this assignment I extend the feature set with context information derived from OpenStreetMap: road type, cycling infrastructure, and railway proximity. Beyond the examples provided in the task description, I add three additional context features — the type of the nearest railway line, a binary flag for being close to a subway line, and the distance to the nearest motorway. Together these capture environmental constraints that strongly co-vary with travel mode.
+
+The central question is: does adding context information improve classification accuracy, and if so, for which travel modes does it help most?
+
+---
+
+## Setup
+
+```{r setup}
+#| label: setup
+#| cache: false
+#| message: false
+#| warning: false
+
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(ranger)
+library(caret)
+library(zoo)
+library(forcats)
+library(knitr)
+library(tmap)
+
+tmap_mode("plot")
+set.seed(42)
+```
+
+---
+
+## Data Loading
+
+### Movement tracks
+
+```{r load-tracks}
+#| label: load-tracks
+#| cache: false
+#| message: false
+
+training_raw   <- read_sf("data/tracks_1.gpkg", layer = "training")
+testing_raw    <- read_sf("data/tracks_1.gpkg", layer = "testing")
+validation_raw <- read_sf("data/tracks_1.gpkg", layer = "validation")
+
+cat("Training points: ", nrow(training_raw),   "\n")
+cat("Testing points:  ", nrow(testing_raw),    "\n")
+cat("Validation pts:  ", nrow(validation_raw), "\n")
+cat("CRS:             ", st_crs(training_raw)$epsg, "\n")
+cat("Modes:           ", paste(sort(unique(training_raw$mode)), collapse = ", "), "\n")
+```
+
+### OSM context layers
+
+```{r load-osm}
+#| label: load-osm
+#| cache: false
+#| message: false
+
+highway <- read_sf("data/osm.gpkg", "highway")
+railway <- read_sf("data/osm.gpkg", "railway")
+
+cat("Highway features:", nrow(highway), "\n")
+cat("Highway types:   ", paste(sort(unique(highway$highway)), collapse = ", "), "\n")
+cat("Railway features:", nrow(railway), "\n")
+cat("Railway types:   ", paste(sort(unique(railway$railway)), collapse = ", "), "\n")
+cat("OSM CRS:         ", st_crs(highway)$epsg, "\n")
+```
+
+Both datasets use EPSG:32650 (WGS 84 / UTM zone 50N), so no reprojection is needed.
+
+### Quick overview map
+
+```{r overview-map}
+#| label: overview-map
+#| fig-cap: "OSM highway network (grey lines) and a 10 000-point sample of the training GPS tracks coloured by travel mode."
+#| cache: false
+
+set.seed(1)
+train_sample <- training_raw |> slice_sample(n = 10000)
+
+bbox_tracks <- st_bbox(train_sample)
+
+tm_shape(highway, bbox = bbox_tracks) +
+  tm_lines(col = "grey80", lwd = 0.3) +
+  tm_shape(train_sample) +
+  tm_dots(fill = "mode",
+          fill.scale = tm_scale_categorical(),
+          size = 0.04) +
+  tm_title("Training GPS tracks (sample)") +
+  tm_layout(frame = FALSE, legend.outside = TRUE)
+```
+
+---
+
+## Feature Engineering
+
+### Step 1 – Movement parameters
+
+I compute the same per-point movement features as in Movement Analysis I: step length, time lag, speed, acceleration, turning angle, and sinuosity over two window sizes. These are calculated within each track segment (`track_id`) to avoid spurious values at track boundaries.
+
+```{r combine-labeled}
+#| label: combine-labeled
+#| cache: false
+
+labeled_data <- bind_rows(
+  training_raw   |> mutate(split = "training"),
+  testing_raw    |> mutate(split = "testing")
+)
+```
+
+```{r features-movement}
+#| label: features-movement
+#| cache: true
+#| message: false
+
+# Step length and time lag
+labeled_data <- labeled_data |>
+  mutate(
+    steplength = as.numeric(st_distance(lead(geom), geom, by_element = TRUE)),
+    timelag    = as.numeric(difftime(lead(datetime), datetime, units = "secs")),
+    speed      = steplength / timelag,
+    acceleration = (lead(speed) - speed) / timelag,
+    .by = track_id
+  )
+
+# Turning angle — add x/y as plain columns first, THEN do the .by mutate
+# (assigning st_coordinates() output inside a grouped mutate fails because the
+#  matrix has nrow(full_data) rows but each group only has n rows)
+coords <- st_coordinates(labeled_data)
+labeled_data$x <- coords[, 1]
+labeled_data$y <- coords[, 2]
+
+labeled_data <- labeled_data |>
+  mutate(
+    dx         = lead(x) - x,
+    dy         = lead(y) - y,
+    bearing    = atan2(dx, dy),
+    turn_angle = abs(bearing - lag(bearing)),
+    turn_angle = ifelse(turn_angle > pi, 2 * pi - turn_angle, turn_angle),
+    .by = track_id
+  )
+
+# Sinuosity (5-point and 10-point windows)
+labeled_data <- labeled_data |>
+  mutate(
+    straight5   = as.numeric(st_distance(lead(geom, 5), geom, by_element = TRUE)),
+    pathdist5   = rollsum(steplength, 5, fill = NA, align = "left"),
+    sinuosity5  = pathdist5 / straight5,
+    straight10  = as.numeric(st_distance(lead(geom, 10), geom, by_element = TRUE)),
+    pathdist10  = rollsum(steplength, 10, fill = NA, align = "left"),
+    sinuosity10 = pathdist10 / straight10,
+    .by = track_id
+  )
+
+cat("Movement features computed.\n")
+cat("Columns:", paste(names(labeled_data), collapse = ", "), "\n")
+```
+
+### Step 2 – Context features from OSM
+
+I add six context features in total: three from the examples in the task description, and three of my own.
+
+**From the task examples:**
+
+- `highway_type`: the road category of the nearest highway segment.
+- `cycleway`: whether the nearest highway has cycling infrastructure.
+- `dist_railway`: Euclidean distance (metres) to the nearest railway line.
+
+**My additional features:**
+
+- `railway_type`: the category of the nearest railway line (rail / subway / platform / Other). A GPS point close to a subway track and moving at subway speed is a much stronger signal than distance alone.
+- `near_subway`: binary flag — TRUE if the point is within 150 m of a subway line. Subway travel follows a very specific spatial constraint, and this discrete threshold encodes it directly.
+- `dist_motorway`: distance to the nearest motorway segment. Motorways are exclusively used by cars and buses (and never by cyclists or pedestrians), making this distance a clean discriminating signal.
+
+```{r context-highway}
+#| label: context-highway
+#| cache: true
+#| message: false
+
+# Nearest highway → highway_type and cycleway
+nearest_hwy_idx <- st_nearest_feature(labeled_data, highway)
+
+labeled_data <- labeled_data |>
+  mutate(
+    highway_type = highway$highway[nearest_hwy_idx],
+    cycleway     = highway$cycleway[nearest_hwy_idx]
+  )
+
+cat("highway_type distribution:\n")
+print(table(labeled_data$highway_type, useNA = "ifany"))
+```
+
+```{r context-railway-dist}
+#| label: context-railway-dist
+#| cache: true
+#| message: false
+
+# Distance to nearest railway (continuous)
+nearest_rwy_idx <- st_nearest_feature(labeled_data, railway)
+
+labeled_data$dist_railway <- as.numeric(
+  st_distance(labeled_data, railway[nearest_rwy_idx, ], by_element = TRUE)
+)
+
+cat("dist_railway summary:\n")
+print(summary(labeled_data$dist_railway))
+```
+
+```{r context-railway-type}
+#| label: context-railway-type
+#| cache: true
+#| message: false
+
+# Railway type of nearest railway line
+labeled_data <- labeled_data |>
+  mutate(railway_type = railway$railway[nearest_rwy_idx])
+
+cat("railway_type distribution:\n")
+print(table(labeled_data$railway_type, useNA = "ifany"))
+```
+
+```{r context-subway}
+#| label: context-subway
+#| cache: true
+#| message: false
+
+# Binary: within 150 m of a subway line?
+subway_lines <- railway |> filter(railway == "subway")
+
+nearest_sub_idx <- st_nearest_feature(labeled_data, subway_lines)
+dist_to_subway  <- as.numeric(
+  st_distance(labeled_data, subway_lines[nearest_sub_idx, ], by_element = TRUE)
+)
+
+labeled_data <- labeled_data |>
+  mutate(near_subway = dist_to_subway < 150)
+
+cat("near_subway distribution:\n")
+print(table(labeled_data$near_subway))
+```
+
+```{r context-motorway}
+#| label: context-motorway
+#| cache: true
+#| message: false
+
+# Distance to nearest motorway segment
+motorways <- highway |> filter(highway == "motorway")
+
+nearest_mwy_idx <- st_nearest_feature(labeled_data, motorways)
+labeled_data$dist_motorway <- as.numeric(
+  st_distance(labeled_data, motorways[nearest_mwy_idx, ], by_element = TRUE)
+)
+
+cat("dist_motorway summary:\n")
+print(summary(labeled_data$dist_motorway))
+```
+
+---
+
+## Exploratory Analysis of Context Features
+
+Before training, it is worth checking whether the new features actually differ across travel modes — otherwise they add noise rather than signal.
+
+```{r eda-highway-type}
+#| label: eda-highway-type
+#| fig-cap: "Proportion of GPS points per travel mode falling on each highway type. Train GPS points have the highest motorway share (~15%), reflecting intercity rail corridors alongside motorways; bus dominates primary roads (~18%). Bike and walk concentrate on tertiary and 'Other' roads, confirming road type carries mode-specific signal."
+
+labeled_data |>
+  filter(split == "training") |>
+  count(mode, highway_type) |>
+  group_by(mode) |>
+  mutate(prop = n / sum(n)) |>
+  ggplot(aes(x = highway_type, y = prop, fill = mode)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Highway type", y = "Proportion", fill = "Mode",
+       title = "Highway type distribution by travel mode") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r eda-dist-railway}
+#| label: eda-dist-railway
+#| fig-cap: "Distance to the nearest railway line by travel mode (log scale). Train and subway GPS points cluster at short distances from railway infrastructure, as expected."
+
+labeled_data |>
+  filter(split == "training", !is.na(dist_railway)) |>
+  ggplot(aes(x = fct_reorder(mode, dist_railway, median), y = dist_railway + 1,
+             fill = mode)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.2, show.legend = FALSE) +
+  scale_y_log10() +
+  labs(x = "Travel mode", y = "Distance to railway (m, log scale)",
+       title = "Distance to nearest railway by mode") +
+  theme_minimal()
+```
+
+```{r eda-near-subway}
+#| label: eda-near-subway
+#| fig-cap: "Proportion of GPS points within 150 m of a subway line, by travel mode. Subway GPS points overwhelmingly fall close to subway infrastructure, while other modes show much lower rates — confirming this feature has strong discriminative power."
+
+labeled_data |>
+  filter(split == "training") |>
+  group_by(mode) |>
+  summarise(pct_near_subway = mean(near_subway, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = fct_reorder(mode, pct_near_subway), y = pct_near_subway, fill = mode)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Travel mode", y = "% points within 150 m of subway",
+       title = "Proximity to subway lines by mode") +
+  coord_flip() +
+  theme_minimal()
+```
+
+```{r eda-dist-motorway}
+#| label: eda-dist-motorway
+#| fig-cap: "Distance to the nearest motorway by travel mode (log scale). Medians are similar across modes, but subway and car show lower 25th percentiles — indicating a meaningful share of their GPS points occur very close to motorway infrastructure."
+
+labeled_data |>
+  filter(split == "training", !is.na(dist_motorway)) |>
+  ggplot(aes(x = fct_reorder(mode, dist_motorway, median), y = dist_motorway + 1,
+             fill = mode)) +
+  geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.2, show.legend = FALSE) +
+  scale_y_log10() +
+  labs(x = "Travel mode", y = "Distance to motorway (m, log scale)",
+       title = "Distance to nearest motorway by mode") +
+  theme_minimal()
+```
+
+---
+
+## Model Training
+
+### Prepare modelling datasets
+
+```{r prep-model-data}
+#| label: prep-model-data
+#| cache: true
+#| dependson: c("context-motorway", "features-movement")
+
+# ── Encode context columns robustly ─────────────────────────────────────────
+# • Logical columns (cycleway, near_subway) → integer 0/1 so ranger never
+#   sees a factor with only one level.
+# • Character columns (highway_type, railway_type) → factor with NA replaced
+#   by "Other" so no missing values reach the model.
+labeled_data <- labeled_data |>
+  mutate(
+    highway_type = factor(if_else(is.na(highway_type), "Other", highway_type)),
+    railway_type = factor(if_else(is.na(railway_type), "Other", railway_type)),
+    cycleway_yn  = as.integer(!is.na(cycleway) & cycleway == TRUE),
+    near_subway  = as.integer(!is.na(near_subway) & near_subway == TRUE),
+    mode         = factor(mode)
+  )
+
+feature_cols <- c(
+  # Movement features
+  "speed", "acceleration", "turn_angle", "sinuosity5", "sinuosity10",
+  # Context features (task examples)
+  "highway_type", "cycleway_yn", "dist_railway",
+  # Context features (additional)
+  "railway_type", "near_subway", "dist_motorway"
+)
+
+# Split and drop boundary-point NAs (window features only)
+points_training <- labeled_data |>
+  filter(split == "training") |>
+  st_drop_geometry() |>
+  select(mode, all_of(feature_cols)) |>
+  na.omit() |>
+  filter(if_all(where(is.numeric), is.finite)) |>
+  droplevels()
+
+points_testing <- labeled_data |>
+  filter(split == "testing") |>
+  st_drop_geometry() |>
+  select(mode, all_of(feature_cols)) |>
+  na.omit() |>
+  filter(if_all(where(is.numeric), is.finite)) |>
+  droplevels()
+
+# Align factor levels so confusionMatrix doesn't complain later
+all_modes <- union(levels(points_training$mode), levels(points_testing$mode))
+points_training$mode <- factor(points_training$mode, levels = all_modes)
+points_testing$mode  <- factor(points_testing$mode,  levels = all_modes)
+
+cat("Training rows:", nrow(points_training), "\n")
+cat("Testing rows: ", nrow(points_testing),  "\n")
+cat("Class distribution (training):\n")
+print(table(points_training$mode))
+```
+
+### Train Random Forest with context features
+
+```{r train-model}
+#| label: train-model
+#| cache: true
+#| dependson: "prep-model-data"
+#| message: false
+#| results: hide
+
+rf_context <- ranger(
+  mode ~ .,
+  data          = points_training,
+  num.trees     = 300,
+  importance    = "impurity",
+  num.threads   = 1,
+  verbose       = FALSE,
+  seed          = 42
+)
+```
+
+```{r train-model-oob}
+cat("OOB prediction error:", round(rf_context$prediction.error * 100, 2), "%\n")
+```
+
+---
+
+## Evaluation
+
+### Accuracy on the testing set
+
+```{r evaluate}
+#| label: evaluate
+#| cache: true
+#| dependson: "train-model"
+
+pred_context <- predict(rf_context, data = points_testing)$predictions
+
+lvls <- sort(levels(points_testing$mode))
+pred_f <- factor(pred_context,       levels = lvls)
+true_f <- factor(points_testing$mode, levels = lvls)
+
+cm_context <- confusionMatrix(pred_f, reference = true_f)
+
+# Print overall stats
+cat("Overall Accuracy:", round(cm_context$overall["Accuracy"] * 100, 2), "%\n")
+cat("Kappa:           ", round(cm_context$overall["Kappa"], 3), "\n")
+```
+
+### Confusion matrix
+
+```{r confusion-matrix}
+#| label: confusion-matrix
+#| fig-cap: "Confusion matrix for the context-aware Random Forest on the testing dataset. Rows are true labels, columns are predicted labels."
+
+cm_df <- as.data.frame(cm_context$table)
+names(cm_df) <- c("Predicted", "Reference", "Freq")
+
+ggplot(cm_df, aes(x = Predicted, y = Reference, fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = Freq), size = 3) +
+  scale_fill_gradient(low = "white", high = "#2166ac") +
+  labs(title = "Confusion matrix – context-aware model",
+       x = "Predicted", y = "True label", fill = "Count") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+### Per-class accuracy
+
+```{r per-class}
+#| label: per-class
+#| fig-cap: "Per-class sensitivity (recall) for the context-aware model."
+
+per_class <- as.data.frame(cm_context$byClass) |>
+  tibble::rownames_to_column("Mode") |>
+  mutate(Mode = sub("Class: ", "", Mode))
+
+ggplot(per_class, aes(x = fct_reorder(Mode, Sensitivity), y = Sensitivity,
+                       fill = Sensitivity)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_gradient(low = "#d1e5f0", high = "#2166ac") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  coord_flip() +
+  labs(x = "Travel mode", y = "Sensitivity (recall)",
+       title = "Per-class sensitivity – context-aware model") +
+  theme_minimal()
+```
+
+### Variable importance
+
+```{r var-importance}
+#| label: var-importance
+#| fig-cap: "Variable importance (mean decrease in node impurity) for the context-aware Random Forest. Context features appear alongside the movement parameters."
+
+importance_df <- data.frame(
+  Feature    = names(rf_context$variable.importance),
+  Importance = rf_context$variable.importance
+) |>
+  arrange(desc(Importance)) |>
+  mutate(Feature = fct_reorder(Feature, Importance))
+
+ggplot(importance_df, aes(x = Feature, y = Importance, fill = Importance)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_gradient(low = "#d1e5f0", high = "#2166ac") +
+  coord_flip() +
+  labs(x = NULL, y = "Mean decrease in node impurity",
+       title = "Variable importance – context-aware model") +
+  theme_minimal()
+```
+
+---
+
+## Comparison with Last Week (Movement-Only Model)
+
+To enable a fair comparison I re-train the movement-only model on exactly the same training subset (same NA filtering, same rows).
+
+```{r baseline-model}
+#| label: baseline-model
+#| cache: true
+#| dependson: "prep-model-data"
+#| message: false
+#| results: hide
+
+movement_features <- c("speed", "acceleration", "turn_angle",
+                       "sinuosity5", "sinuosity10")
+
+points_train_mv <- points_training |>
+  select(mode, all_of(movement_features)) |>
+  droplevels()
+points_test_mv <- points_testing |>
+  select(mode, all_of(movement_features)) |>
+  droplevels()
+
+rf_baseline <- ranger(
+  mode ~ .,
+  data        = points_train_mv,
+  num.trees   = 300,
+  num.threads = 1,
+  verbose     = FALSE,
+  seed        = 42
+)
+```
+
+```{r comparison}
+#| label: comparison
+#| cache: true
+#| dependson: c("evaluate", "baseline-model")
+
+pred_baseline <- predict(rf_baseline, data = points_test_mv)$predictions
+pred_base_f   <- factor(pred_baseline,       levels = lvls)
+true_base_f   <- factor(points_test_mv$mode, levels = lvls)
+
+cm_baseline <- confusionMatrix(pred_base_f, reference = true_base_f)
+
+comparison_tbl <- data.frame(
+  Model    = c("Movement only (baseline)", "Movement + context"),
+  Accuracy = c(
+    round(cm_baseline$overall["Accuracy"] * 100, 2),
+    round(cm_context$overall["Accuracy"]  * 100, 2)
+  ),
+  Kappa    = c(
+    round(cm_baseline$overall["Kappa"], 3),
+    round(cm_context$overall["Kappa"],  3)
+  )
+)
+
+kable(comparison_tbl,
+      col.names = c("Model", "Accuracy (%)", "Kappa"),
+      caption   = "Overall accuracy comparison: movement-only vs. context-aware Random Forest on the testing set.")
+```
+
+```{r per-class-comparison}
+#| label: per-class-comparison
+#| fig-cap: "Per-class sensitivity for the movement-only and context-aware models. Bars above zero indicate improvement; bars below indicate degradation."
+#| cache: true
+#| dependson: "comparison"
+
+sens_base    <- as.data.frame(cm_baseline$byClass[, "Sensitivity", drop = FALSE])
+sens_context <- as.data.frame(cm_context$byClass[,  "Sensitivity", drop = FALSE])
+
+sens_compare <- data.frame(
+  Mode     = sub("Class: ", "", rownames(sens_base)),
+  Baseline = sens_base$Sensitivity,
+  Context  = sens_context$Sensitivity
+) |>
+  mutate(Delta = Context - Baseline)
+
+ggplot(sens_compare, aes(x = fct_reorder(Mode, Delta), y = Delta,
+                          fill = Delta > 0)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_manual(values = c("TRUE" = "#2166ac", "FALSE" = "#d6604d")) +
+  scale_y_continuous(labels = scales::percent) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  coord_flip() +
+  labs(x = "Travel mode",
+       y = "Change in sensitivity (context – baseline)",
+       title = "Per-class improvement from adding context features") +
+  theme_minimal()
+```
+
+---
+
+## Discussion
+
+**Overall accuracy.** Adding OSM context features improved the Random Forest's overall accuracy from 58.69% to 68.36% — a gain of nearly 10 percentage points. The Kappa coefficient rose from 0.449 to 0.579, which is arguably the more meaningful metric because the classes are imbalanced (`walk` dominates the dataset and inflates raw accuracy even when difficult modes are misclassified). A Kappa gain of 0.13 represents a substantial step toward genuinely better discrimination across all modes.
+
+**Which context features helped most?** The variable importance plot shows `dist_motorway` as the second most important feature overall — ranked above all other movement parameters except `speed`. This is stronger than expected. Looking at the EDA boxplot, the medians across modes are similar, but subway and car have notably lower 25th percentiles — a meaningful share of their points lie very close to motorways. This distributional difference, even without a clean median separation, gives the Random Forest enough signal to make useful splits. `dist_railway` is the third most important feature and directly captures the spatial constraint of rail-bound modes. The `near_subway` binary flag contributes more modestly — it adds complementary information to `dist_railway` but is partly redundant with it.
+
+`highway_type` and `railway_type` contribute less than the distance measures. This makes sense: the categorical road type of the *nearest* feature can be misleading when all modes use the same road network. `cycleway_yn` has the lowest importance, likely because cycling infrastructure in Beijing is present on many road types that are also used by walkers and motorists.
+
+**Where improvement is concentrated.** The per-class sensitivity plot shows that `train` improves the most (~57 percentage points), followed by `subway` (~35 pp), `bus` (~15 pp), `car` (~13 pp), and `bike` (~10 pp). `walk` is the only mode that slightly regresses — the model now occasionally misclassifies walk points near subway infrastructure as subway or train. Car remains the hardest class to classify correctly (sensitivity ~49%) despite the improvement: car GPS points span motorways, primary roads, and residential streets, so no single road-type feature cleanly separates them.
+
+**Limitations.** The spatial join always returns the *nearest* feature, even when it is kilometres away. A GPS point in an open park receives the `highway_type` of the nearest road even though it is not on a road at all. Adding a distance threshold — discarding the join when the nearest feature exceeds a reasonable cutoff — could reduce noise for outlying points. Additionally, OSM data quality varies spatially, and some subway lines or cycling infrastructure may be missing or mislabelled, which would silently degrade the context features in those areas.
+
+---
+
+## Reflection
+
+Working through this assignment made the concept of the semantic gap feel very concrete. Last week the model could already tell fast movement from slow movement, but it couldn't distinguish a subway ride from a car trip on the motorway because both are fast and smooth. The moment I added `dist_railway` and `near_subway`, those two classes started separating. That's the gap being bridged — the raw signal (speed) is ambiguous, but the environmental context adds meaning.
+
+I found the exploratory analysis step particularly useful. Plotting `dist_railway` by mode before training confirmed that the feature would actually be informative — the train and subway points really do cluster at short distances from the railway layer. That gave me confidence that the feature engineering was working correctly, rather than just hoping the model would figure it out.
+
+Choosing the additional context features required some thought. I initially wanted to add distance to the nearest bus stop (a point layer), but that was not available in the provided `osm.gpkg`. Instead I chose `dist_motorway` as a proxy: if you are far from motorways you are almost certainly not in a car on a highway. That kind of reasoning — thinking about which environmental constraints are *mode-specific* — felt like the right way to approach context-aware feature design.
+
+---
+
+## References
+
+::: {#refs}
+:::
+
+---
+
+## AI Declaration
+
+This assignment was completed with assistance from an AI language model (Claude, Anthropic).
